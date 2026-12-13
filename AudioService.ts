@@ -44,6 +44,7 @@ class AudioService {
     private webErrorRetryTimer: any = null;
     private lastWarmedUpSongId: string | null = null;
     private warmupAbortController: AbortController | null = null;
+    private desktopKeepAwakeReleaseTimer: any = null;
     private encryptionEnabled: boolean = getInitialEncryptionEnabled();
 
     constructor() {
@@ -118,6 +119,30 @@ class AudioService {
         });
     }
 
+    private setDesktopKeepAwake(playing: boolean, immediate = false) {
+        if (this.isNative || typeof window === 'undefined' || !('__TAURI__' in window)) return;
+        if (this.desktopKeepAwakeReleaseTimer) {
+            clearTimeout(this.desktopKeepAwakeReleaseTimer);
+            this.desktopKeepAwakeReleaseTimer = null;
+        }
+        const apply = (val: boolean) => {
+            import('@tauri-apps/api/tauri')
+                .then(({ invoke }) => invoke('set_playback_keep_awake', { playing: val }))
+                .catch(() => {});
+        };
+        if (playing || immediate || this.userPaused) {
+            apply(playing);
+        } else {
+            // במעבר בין שירים כשהמסך כבוי, לא משחררים את ה-PowerRequest ל-8 שניות כדי שווינדוס לא יירדם באמצע המעבר
+            this.desktopKeepAwakeReleaseTimer = setTimeout(() => {
+                this.desktopKeepAwakeReleaseTimer = null;
+                if (!this.webAudio || this.webAudio.paused) {
+                    apply(false);
+                }
+            }, 8000);
+        }
+    }
+
     private setupWebAudio() {
         if (this.webAudio) return;
 
@@ -170,10 +195,12 @@ class AudioService {
                 this.webAudio?.pause();
                 return;
             }
+            this.setDesktopKeepAwake(true);
             this.emit('stateChange', { isPlaying: true });
         });
 
         this.webAudio.addEventListener('pause', () => {
+            this.setDesktopKeepAwake(false);
             this.emit('stateChange', { isPlaying: false });
         });
 
@@ -687,6 +714,7 @@ class AudioService {
             this.hls = null;
         }
         if (this.webAudio) {
+            this.setDesktopKeepAwake(false, true);
             this.webAudio.pause();
             this.webAudio.src = '';
         }

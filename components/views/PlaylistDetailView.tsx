@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Playlist, PlaylistItem, YouTubeSearchResult } from '../../types';
 import { formatDuration } from '../../utils/mediaUtils';
 import {
@@ -12,7 +12,8 @@ import {
     PlusIcon,
     PodcastIcon,
     SearchIcon,
-    ShuffleIcon
+    ShuffleIcon,
+    XIcon
 } from '../Icons';
 
 export const PlaylistDetailView: React.FC<{
@@ -74,6 +75,31 @@ export const PlaylistDetailView: React.FC<{
 }) => {
     const longPressTimer = useRef<any>(null);
     const isLongPressRef = useRef(false);
+    const filterInputRef = useRef<HTMLInputElement>(null);
+    const [inPlaylistQuery, setInPlaylistQuery] = useState('');
+
+    useEffect(() => {
+        setInPlaylistQuery('');
+    }, [selectedPlaylist.id]);
+
+    const normalizedFilter = inPlaylistQuery.trim().toLowerCase();
+    const filteredEntries = useMemo(() => {
+        const entries = selectedPlaylist.songs.map((song, originalIndex) => ({
+            song,
+            originalIndex
+        }));
+        if (!normalizedFilter) return entries;
+        const tokens = normalizedFilter.split(/\s+/).filter(Boolean);
+        return entries.filter(({ song }) => {
+            const haystack = `${song.title || ''} ${song.author || ''}`.toLowerCase();
+            return tokens.every((token) => haystack.includes(token));
+        });
+    }, [selectedPlaylist.songs, normalizedFilter]);
+
+    const visibleEntries = normalizedFilter
+        ? filteredEntries
+        : filteredEntries.slice(0, playlistDisplayLimit);
+
     const isRenameable =
         !selectedPlaylist.isLikedSongs &&
         !selectedPlaylist.id.startsWith('temp-') &&
@@ -97,13 +123,32 @@ export const PlaylistDetailView: React.FC<{
                     </svg>
                 </button>
                 <h1
-                    className={`font-bold text-xl truncate ${isRenameable ? 'cursor-pointer' : ''}`}
+                    className={`font-bold text-xl truncate flex-1 ${isRenameable ? 'cursor-pointer' : ''}`}
                     onClick={() => {
                         if (isRenameable) onPromptRename();
                     }}
                 >
                     {selectedPlaylist.name}
                 </h1>
+                {selectedPlaylist.songs.length > 0 && (
+                    <button
+                        onClick={() => {
+                            filterInputRef.current?.scrollIntoView({
+                                behavior: 'smooth',
+                                block: 'center'
+                            });
+                            setTimeout(() => filterInputRef.current?.focus(), 150);
+                        }}
+                        className={`p-2 rounded-full transition-colors ${
+                            normalizedFilter
+                                ? 'bg-spotify-primary/20 text-spotify-primary'
+                                : 'bg-black/40 text-gray-300 hover:bg-white/20 hover:text-white'
+                        }`}
+                        title="חיפוש בתוך הפלייליסט"
+                    >
+                        <SearchIcon className="w-5 h-5" />
+                    </button>
+                )}
             </div>
 
             <div className="p-6 flex flex-col items-center text-center bg-gradient-to-b from-white/5 to-transparent">
@@ -172,10 +217,42 @@ export const PlaylistDetailView: React.FC<{
                         )}
                 </div>
 
+                {selectedPlaylist.songs.length > 0 && (
+                    <div className="mb-4 max-w-xl mx-auto">
+                        <div className="relative">
+                            <SearchIcon className="w-4 h-4 absolute right-3.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+                            <input
+                                ref={filterInputRef}
+                                type="text"
+                                value={inPlaylistQuery}
+                                onChange={(e) => setInPlaylistQuery(e.target.value)}
+                                placeholder="חיפוש בתוך הפלייליסט (שם שיר או אמן)..."
+                                className="w-full bg-white/10 hover:bg-white/15 focus:bg-white/15 focus:outline-none focus:ring-1 focus:ring-spotify-primary/70 rounded-full py-2.5 pr-10 pl-10 text-sm text-white placeholder-gray-400 transition-colors"
+                            />
+                            {inPlaylistQuery && (
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setInPlaylistQuery('');
+                                        filterInputRef.current?.focus();
+                                    }}
+                                    className="absolute left-3 top-1/2 -translate-y-1/2 p-1 text-gray-400 hover:text-white rounded-full hover:bg-white/10"
+                                    title="נקה חיפוש"
+                                >
+                                    <XIcon className="w-4 h-4" />
+                                </button>
+                            )}
+                        </div>
+                        {normalizedFilter && (
+                            <div className="mt-1.5 px-2 text-xs text-gray-400">
+                                נמצאו {filteredEntries.length} מתוך {selectedPlaylist.songs.length} שירים
+                            </div>
+                        )}
+                    </div>
+                )}
+
                 <div className="space-y-1">
-                    {selectedPlaylist.songs
-                        .slice(0, playlistDisplayLimit)
-                        .map((song, idx) => {
+                    {visibleEntries.map(({ song, originalIndex }) => {
                             const isCurrentSong = Boolean(
                                 currentSongId && song.id && currentSongId === song.id
                             );
@@ -185,13 +262,13 @@ export const PlaylistDetailView: React.FC<{
 
                             return (
                                 <div
-                                    key={song.id + idx}
+                                    key={song.id + originalIndex}
                                     onClick={() => {
                                         if (!isLongPressRef.current) {
                                             onPlaySong(
                                                 song,
                                                 selectedPlaylist.songs,
-                                                idx,
+                                                originalIndex,
                                                 false,
                                                 selectedPlaylist.id
                                             );
@@ -216,7 +293,7 @@ export const PlaylistDetailView: React.FC<{
                                         {isCurrentSong && isPlaying ? (
                                             <MusicIcon className="w-4 h-4 text-spotify-primary animate-pulse inline" />
                                         ) : (
-                                            idx + 1
+                                            originalIndex + 1
                                         )}
                                     </div>
                                     <div className="flex-1 min-w-0">
@@ -265,7 +342,22 @@ export const PlaylistDetailView: React.FC<{
                             );
                         })}
 
-                    {selectedPlaylist.songs.length > playlistDisplayLimit && (
+                    {normalizedFilter && filteredEntries.length === 0 && (
+                        <div className="py-10 text-center text-gray-400">
+                            <p className="text-sm mb-3">
+                                לא נמצאו שירים התואמים ל־"{inPlaylistQuery.trim()}"
+                            </p>
+                            <button
+                                type="button"
+                                onClick={() => setInPlaylistQuery('')}
+                                className="px-4 py-1.5 rounded-full bg-white/10 hover:bg-white/20 text-white text-xs transition-colors"
+                            >
+                                נקה חיפוש
+                            </button>
+                        </div>
+                    )}
+
+                    {!normalizedFilter && selectedPlaylist.songs.length > playlistDisplayLimit && (
                         <div
                             ref={observerRef}
                             className="h-16 w-full flex items-center justify-center"
