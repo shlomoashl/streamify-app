@@ -25,7 +25,7 @@ impl WindowsPowerGuard {
         use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
         use windows_sys::Win32::System::Power::PowerCreateRequest;
         use windows_sys::Win32::System::Threading::{
-            POWER_REQUEST_CONTEXT_SIMPLE_STRING, POWER_REQUEST_CONTEXT_VERSION, REASON_CONTEXT,
+            POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
         };
 
         if self.handle != 0 && self.handle != INVALID_HANDLE_VALUE {
@@ -34,7 +34,7 @@ impl WindowsPowerGuard {
 
         let mut reason_utf16: Vec<u16> = "Streamify audio playback\0".encode_utf16().collect();
         let mut ctx: REASON_CONTEXT = unsafe { std::mem::zeroed() };
-        ctx.Version = POWER_REQUEST_CONTEXT_VERSION;
+        ctx.Version = 0; // POWER_REQUEST_CONTEXT_VERSION
         ctx.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
         ctx.Reason.SimpleReasonString = reason_utf16.as_mut_ptr();
 
