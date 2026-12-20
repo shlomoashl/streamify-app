@@ -158,6 +158,7 @@ public class PlaybackService extends MediaSessionService {
     private volatile boolean pausedByCall = false;
     private volatile boolean pausedByAudioFocus = false;
     private volatile boolean pausedByExternalAudio = false;
+    private volatile boolean isDuckedByTransientFocus = false;
     private volatile boolean hasAudioFocus = false;
     private volatile boolean isPausingForCall = false;
 
@@ -200,7 +201,7 @@ public class PlaybackService extends MediaSessionService {
         @Override
         public void run() {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || audioManager == null || player == null) return;
-            if (userPaused || isAnyCallActive() || !player.isPlaying()) return;
+            if (userPaused || isAnyCallActive() || isDuckedByTransientFocus || !player.isPlaying()) return;
             try {
                 List<AudioPlaybackConfiguration> configs = audioManager.getActivePlaybackConfigurations();
                 int activeStreams = countNonNavigationActiveStreams(configs);
@@ -306,6 +307,7 @@ public class PlaybackService extends MediaSessionService {
         this.pausedByCall = false;
         this.pausedByAudioFocus = false;
         this.pausedByExternalAudio = false;
+        this.isDuckedByTransientFocus = false;
         mainHandler.removeCallbacks(resumeAfterCallRunnable);
         mainHandler.removeCallbacks(otherMediaConflictRunnable);
         if (paused) {
@@ -313,6 +315,7 @@ public class PlaybackService extends MediaSessionService {
             retryHandler.removeCallbacksAndMessages(null);
             abandonAudioFocus();
             if (player != null) {
+                player.setVolume(1.0f);
                 player.setPlayWhenReady(false);
                 player.pause();
             }
@@ -320,6 +323,9 @@ public class PlaybackService extends MediaSessionService {
         } else {
             SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             prefs.edit().putBoolean("user_paused", false).commit();
+            if (player != null) {
+                player.setVolume(1.0f);
+            }
             requestAudioFocusIfNeeded();
         }
     }
@@ -853,9 +859,9 @@ public class PlaybackService extends MediaSessionService {
 
         switch (focusChange) {
             case AudioManager.AUDIOFOCUS_LOSS:
-                // אפליקציה אחרת לקחה פוקוס מלא — עוצרים מיד (ואם הפוקוס יחזור בסיום סרטון קצר, נוכל להמשיך)
-            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                // אפליקציה אחרת לקחה פוקוס מלא — עוצרים מיד
                 hasAudioFocus = false;
+                isDuckedByTransientFocus = false;
                 mainHandler.removeCallbacks(resumeAfterCallRunnable);
                 if (!userPaused && (player.isPlaying() || player.getPlayWhenReady())) {
                     pausedByAudioFocus = true;
@@ -863,24 +869,52 @@ public class PlaybackService extends MediaSessionService {
                     saveCurrentPositionSafely(false);
                     isPausingForCall = true;
                     try {
+                        player.setVolume(1.0f);
                         player.setPlayWhenReady(false);
                         player.pause();
                     } finally {
                         isPausingForCall = false;
                     }
                     PluginEvents.postEvent("playbackState", false);
-                    postNativeLog("⏸️ Paused by AudioFocus (" + focusChange + ") at " + posMs + "ms");
+                    postNativeLog("⏸️ Paused by AUDIOFOCUS_LOSS at " + posMs + "ms");
+                }
+                break;
+
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                // אם זו הנחיית ניווט בלבד (Waze/Maps) בלי שיחה — מנמיכים ל-20% במקום לעצור!
+                if (navOnly && !isAnyCallActive()) {
+                    isDuckedByTransientFocus = true;
+                    mainHandler.removeCallbacks(otherMediaConflictRunnable);
+                    player.setVolume(0.20f);
+                    postNativeLog("🔉 Navigation TRANSIENT -> Ducking volume to 20%");
+                } else {
+                    hasAudioFocus = false;
+                    isDuckedByTransientFocus = false;
+                    mainHandler.removeCallbacks(resumeAfterCallRunnable);
+                    if (!userPaused && (player.isPlaying() || player.getPlayWhenReady())) {
+                        pausedByAudioFocus = true;
+                        long posMs = player.getCurrentPosition();
+                        saveCurrentPositionSafely(false);
+                        isPausingForCall = true;
+                        try {
+                            player.setVolume(1.0f);
+                            player.setPlayWhenReady(false);
+                            player.pause();
+                        } finally {
+                            isPausingForCall = false;
+                        }
+                        PluginEvents.postEvent("playbackState", false);
+                        postNativeLog("⏸️ Paused by AUDIOFOCUS_LOSS_TRANSIENT at " + posMs + "ms");
+                    }
                 }
                 break;
 
             case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
-                // במולטימדיה לרכב ובגוגל צ'אט/וואטסאפ נשלח CAN_DUCK במקום TRANSIENT!
-                // רק אם זו הנחיה קולית של Waze/Maps מנמיכים ל-25%; בכל מקרה אחר (שיחת בלוטות' או וידאו) — עוצרים!
-                if (navOnly && !isAnyCallActive()) {
-                    postNativeLog("🔉 Navigation ducking volume to 25%");
-                    player.setVolume(0.25f);
-                } else {
+                // Waze / Google Maps / הנחיות קוליות שולחים CAN_DUCK לפני שמתחיל זרם האודיו שלהם:
+                // מנמיכים ל-20% במקום להשתיק/לעצור, אלא אם כן יש שיחה פעילה
+                if (isAnyCallActive()) {
                     hasAudioFocus = false;
+                    isDuckedByTransientFocus = false;
                     mainHandler.removeCallbacks(resumeAfterCallRunnable);
                     if (!userPaused && (player.isPlaying() || player.getPlayWhenReady())) {
                         pausedByAudioFocus = true;
@@ -894,13 +928,19 @@ public class PlaybackService extends MediaSessionService {
                             isPausingForCall = false;
                         }
                         PluginEvents.postEvent("playbackState", false);
-                        postNativeLog("⏸️ Paused on CAN_DUCK (video/BT call, navOnly=false) at " + posMs + "ms");
+                        postNativeLog("⏸️ Paused on CAN_DUCK (active call) at " + posMs + "ms");
                     }
+                } else {
+                    isDuckedByTransientFocus = true;
+                    mainHandler.removeCallbacks(otherMediaConflictRunnable);
+                    player.setVolume(0.20f);
+                    postNativeLog("🔉 Waze/Navigation CAN_DUCK -> Ducking volume to 20%");
                 }
                 break;
 
             case AudioManager.AUDIOFOCUS_GAIN:
                 hasAudioFocus = true;
+                isDuckedByTransientFocus = false;
                 player.setVolume(1.0f);
                 if ((pausedByAudioFocus || pausedByCall || pausedByExternalAudio) && !userPaused && !isAnyCallActive()) {
                     postNativeLog("🔊 AUDIOFOCUS_GAIN -> Scheduling resume");
@@ -925,9 +965,13 @@ public class PlaybackService extends MediaSessionService {
                 continue;
             }
             int usage = attrs.getUsage();
-            // מתעלמים רק מהנחיות ניווט (Waze/Maps) וצלילי הקשה קצרים של המערכת
+            int contentType = attrs.getContentType();
+            // מתעלמים מהנחיות ניווט (Waze/Maps), עוזרת קולית, צלילי הקשה והתראות דיבור קצרות
             if (usage != android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
-                    && usage != android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION) {
+                    && usage != android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION
+                    && usage != android.media.AudioAttributes.USAGE_ASSISTANT
+                    && !(usage == android.media.AudioAttributes.USAGE_NOTIFICATION
+                            && contentType == android.media.AudioAttributes.CONTENT_TYPE_SPEECH)) {
                 count++;
             }
         }
@@ -976,7 +1020,7 @@ public class PlaybackService extends MediaSessionService {
 
         int activeStreams = countNonNavigationActiveStreams(configs);
 
-        if (!callConfigNow && !userPaused && !isAnyCallActive() && player != null && player.isPlaying()) {
+        if (!callConfigNow && !userPaused && !isAnyCallActive() && !isDuckedByTransientFocus && player != null && player.isPlaying()) {
             if (activeStreams >= 2) {
                 mainHandler.removeCallbacks(otherMediaConflictRunnable);
                 mainHandler.postDelayed(otherMediaConflictRunnable, 450);
