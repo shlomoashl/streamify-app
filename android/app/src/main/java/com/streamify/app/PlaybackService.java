@@ -115,7 +115,6 @@ public class PlaybackService extends MediaSessionService {
     private volatile boolean btHeadsetCallActive = false;
     private volatile boolean btClientCallActive = false;
     private volatile boolean audioModeCallActive = false;
-    private volatile boolean playbackConfigCallActive = false;
 
     private volatile boolean pausedByCall = false;
     private volatile boolean pausedByAudioFocus = false;
@@ -730,8 +729,7 @@ public class PlaybackService extends MediaSessionService {
                 || scoCallActive
                 || btHeadsetCallActive
                 || btClientCallActive
-                || audioModeCallActive
-                || playbackConfigCallActive;
+                || audioModeCallActive;
     }
 
     private String describeActiveCallFlags() {
@@ -741,7 +739,6 @@ public class PlaybackService extends MediaSessionService {
         if (btHeadsetCallActive) sb.append("btH ");
         if (btClientCallActive) sb.append("btC ");
         if (audioModeCallActive) sb.append("mode ");
-        if (playbackConfigCallActive) sb.append("cfg ");
         return sb.length() == 0 ? "none" : sb.toString().trim();
     }
 
@@ -904,9 +901,10 @@ public class PlaybackService extends MediaSessionService {
                 continue;
             }
             int usage = attrs.getUsage();
-            // מתעלמים רק מהנחיות ניווט (Waze/Maps) וצלילי הקשה קצרים של המערכת
-            if (usage != android.media.AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
-                    && usage != android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION) {
+            // סופרים רק זרמי מדיה/וידאו/משחקים/לא-ידוע (מתעלמים מניווט, צלילי הקשה וערוצי שיחה פתוחים קבוע במולטימדיה)
+            if (usage == android.media.AudioAttributes.USAGE_MEDIA
+                    || usage == android.media.AudioAttributes.USAGE_GAME
+                    || usage == android.media.AudioAttributes.USAGE_UNKNOWN) {
                 count++;
             }
         }
@@ -928,34 +926,12 @@ public class PlaybackService extends MediaSessionService {
         return sb.toString();
     }
 
-    private boolean hasActiveCallPlaybackConfig(List<AudioPlaybackConfiguration> configs) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || configs == null) return false;
-        for (AudioPlaybackConfiguration cfg : configs) {
-            if (cfg == null) continue;
-            android.media.AudioAttributes attrs = cfg.getAudioAttributes();
-            if (attrs == null) continue;
-            int usage = attrs.getUsage();
-            if (usage == android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION
-                    || usage == android.media.AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING
-                    || usage == android.media.AudioAttributes.USAGE_NOTIFICATION_RINGTONE
-                    || usage == android.media.AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_REQUEST) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private void handleActivePlaybackConfigs(List<AudioPlaybackConfiguration> configs) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || configs == null) return;
-        boolean callConfigNow = hasActiveCallPlaybackConfig(configs);
-        if (callConfigNow != playbackConfigCallActive) {
-            playbackConfigCallActive = callConfigNow;
-            updateCallState("PLAYBACK_CONFIG_CALL:" + callConfigNow + " " + describePlaybackConfigs(configs));
-        }
 
         int activeStreams = countNonNavigationActiveStreams(configs);
 
-        if (!callConfigNow && !userPaused && !isAnyCallActive() && !isDuckedForNav && player != null && player.isPlaying()) {
+        if (!userPaused && !isAnyCallActive() && !isDuckedForNav && player != null && player.isPlaying()) {
             if (activeStreams >= 2) {
                 mainHandler.removeCallbacks(otherMediaConflictRunnable);
                 mainHandler.postDelayed(otherMediaConflictRunnable, 450);
