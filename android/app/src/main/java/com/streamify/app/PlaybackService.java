@@ -96,48 +96,13 @@ public class PlaybackService extends MediaSessionService {
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
 
-    // ניטור שיחות נכנסות/פעילות (סלולר, Bluetooth HFP/SCO/HeadsetClient/CarMCU, VoIP/WhatsApp) + AudioFocus + ניגון מאפליקציה אחרת
+    // ניטור שיחות נכנסות/פעילות (סלולר, Bluetooth HFP/SCO/HeadsetClient, VoIP/WhatsApp) + AudioFocus + ניגון מאפליקציה אחרת
     private static final String ACTION_HFP_CLIENT_AUDIO_STATE_CHANGED =
             "android.bluetooth.headsetclient.profile.action.AUDIO_STATE_CHANGED";
     private static final String ACTION_HFP_CLIENT_AG_CALL_CHANGED =
             "android.bluetooth.headsetclient.profile.action.AG_CALL_CHANGED";
     private static final String EXTRA_HFP_CLIENT_CALL =
             "android.bluetooth.headsetclient.extra.CALL";
-    private static final String ACTION_STREAM_MUTE_CHANGED =
-            "android.media.STREAM_MUTE_CHANGED_ACTION";
-    private static final String ACTION_VOLUME_CHANGED =
-            "android.media.VOLUME_CHANGED_ACTION";
-    private static final String ACTION_MASTER_MUTE_CHANGED =
-            "android.media.MASTER_MUTE_CHANGED_ACTION";
-
-    private static final String[] CAR_BT_CALL_ACTIONS = new String[] {
-            "com.syu.bt.call",
-            "com.syu.ms.bt",
-            "com.fyt.bt.call",
-            "com.syu.bt.action.CALL_STATE",
-            "com.ts.bt.call_state",
-            "com.tw.bt.call",
-            "android.intent.action.BT_CALL_STATE",
-            "com.topway.bt.call",
-            "com.autochips.bluetooth.BtDialPadActivity.action.BLUETOOTH_CALL_STATUS",
-            "com.autochips.bluetooth.hf.BluetoothHfUtility.action.callStateChange",
-            "com.microntek.bt.report",
-            "com.nwd.action.ACTION_BT_CALL",
-            "com.xyauto.broadcast.bt.call",
-            "com.bosion.bt.call"
-    };
-
-    private static final String[] CAR_BT_SYS_PROPS = new String[] {
-            "sys.syu.bt.call",
-            "persist.syu.bt.call",
-            "sys.fyt.bt.call",
-            "sys.bt.call",
-            "sys.bt.call.state",
-            "persist.sys.bt.call",
-            "sys.ts.bt.call",
-            "sys.tw.bt.call",
-            "sys.autochips.bt.call"
-    };
 
     private AudioManager audioManager;
     private Object audioModeChangedListener;
@@ -149,9 +114,6 @@ public class PlaybackService extends MediaSessionService {
     private volatile boolean scoCallActive = false;
     private volatile boolean btHeadsetCallActive = false;
     private volatile boolean btClientCallActive = false;
-    private volatile boolean carVendorBtCallActive = false;
-    private volatile boolean carSysPropBtCallActive = false;
-    private volatile boolean streamMutedCallActive = false;
     private volatile boolean audioModeCallActive = false;
     private volatile boolean playbackConfigCallActive = false;
 
@@ -177,7 +139,6 @@ public class PlaybackService extends MediaSessionService {
         public void run() {
             if (audioManager != null) {
                 audioModeCallActive = isCallAudioMode(audioManager.getMode());
-                streamMutedCallActive = isMusicStreamMuted();
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     int activeStreams = countNonNavigationActiveStreams(audioManager.getActivePlaybackConfigurations());
                     if (pausedByExternalAudio && activeStreams >= 1) {
@@ -189,7 +150,8 @@ public class PlaybackService extends MediaSessionService {
                 pausedByCall = false;
                 pausedByAudioFocus = false;
                 pausedByExternalAudio = false;
-                postNativeLog("📞 Call/External audio interruption ended -> Resuming playback from " + player.getCurrentPosition() + "ms");
+                isDuckedForNav = false;
+                postNativeLog("📞 Call/Focus interruption ended -> Resuming playback from " + player.getCurrentPosition() + "ms");
                 requestAudioFocusIfNeeded();
                 player.setVolume(1.0f);
                 player.setPlayWhenReady(true);
@@ -198,67 +160,16 @@ public class PlaybackService extends MediaSessionService {
         }
     };
 
-    private final Runnable verifyCanDuckRunnable = new Runnable() {
-        @Override
-        public void run() {
-            if (player == null || userPaused || !isDuckedForNav) return;
-            // אם בינתיים זוהתה שיחה או אפליקציית וידאו/מדיה אחרת (לא Waze) — עוצרים מיד כמו בגרסה שעבדה!
-            if (isAnyCallActive()) {
-                pauseForAudioFocus("CAN_DUCK_VERIFY_CALL");
-                return;
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && audioManager != null) {
-                try {
-                    List<AudioPlaybackConfiguration> configs = audioManager.getActivePlaybackConfigurations();
-                    int nonNavStreams = countNonNavigationActiveStreams(configs);
-                    if (nonNavStreams >= 2) {
-                        pauseForAudioFocus("CAN_DUCK_VERIFY_VIDEO(streams=" + nonNavStreams + ")");
-                        return;
-                    }
-                } catch (Exception ignored) {}
-            }
-        }
-    };
-
-    private final Runnable verifyTransientNavRunnable = new Runnable() {
-        @Override
-        public void run() {
-            if (player == null || userPaused || !pausedByAudioFocus || isAnyCallActive()) return;
-            // אם עברו 250ms מאז AUDIOFOCUS_LOSS_TRANSIENT וכעת רואים שזה רק Waze (ניווט בלבד) —
-            // מחזירים את המוזיקה לנגן על 20% במקום להישאר על Pause!
-            if (hasActiveNavigationGuidance()) {
-                pausedByAudioFocus = false;
-                isDuckedForNav = true;
-                duckedForNavStartMs = System.currentTimeMillis();
-                player.setVolume(0.20f);
-                player.setPlayWhenReady(true);
-                player.play();
-                postNativeLog("🔉 Waze detected after TRANSIENT -> Resuming at 20% volume");
-            }
-        }
-    };
-
-    private final Runnable restoreNavVolumeRunnable = new Runnable() {
-        @Override
-        public void run() {
-            if (isDuckedForNav && player != null && !hasActiveNavigationGuidance()) {
-                isDuckedForNav = false;
-                player.setVolume(1.0f);
-                postNativeLog("🔊 Waze guidance finished -> Restored volume to 100%");
-            }
-        }
-    };
-
     private final Runnable otherMediaConflictRunnable = new Runnable() {
         @Override
         public void run() {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || audioManager == null || player == null) return;
-            if (userPaused || isAnyCallActive() || !player.isPlaying()) return;
+            // בזמן ש-Waze מנמיך ל-20% (CAN_DUCK), לא עוצרים את המוזיקה
+            if (userPaused || isAnyCallActive() || isDuckedForNav || !player.isPlaying()) return;
             try {
                 List<AudioPlaybackConfiguration> configs = audioManager.getActivePlaybackConfigurations();
                 int activeStreams = countNonNavigationActiveStreams(configs);
                 if (activeStreams >= 2) {
-                    isDuckedForNav = false;
                     pausedByExternalAudio = true;
                     long posMs = player.getCurrentPosition();
                     saveCurrentPositionSafely(false);
@@ -364,9 +275,6 @@ public class PlaybackService extends MediaSessionService {
         this.isDuckedForNav = false;
         mainHandler.removeCallbacks(resumeAfterCallRunnable);
         mainHandler.removeCallbacks(otherMediaConflictRunnable);
-        mainHandler.removeCallbacks(verifyCanDuckRunnable);
-        mainHandler.removeCallbacks(verifyTransientNavRunnable);
-        mainHandler.removeCallbacks(restoreNavVolumeRunnable);
         if (paused) {
             this.waitingForNetwork = false;
             retryHandler.removeCallbacksAndMessages(null);
@@ -822,11 +730,19 @@ public class PlaybackService extends MediaSessionService {
                 || scoCallActive
                 || btHeadsetCallActive
                 || btClientCallActive
-                || carVendorBtCallActive
-                || carSysPropBtCallActive
-                || streamMutedCallActive
                 || audioModeCallActive
                 || playbackConfigCallActive;
+    }
+
+    private String describeActiveCallFlags() {
+        StringBuilder sb = new StringBuilder();
+        if (telephonyCallActive) sb.append("tel ");
+        if (scoCallActive) sb.append("sco ");
+        if (btHeadsetCallActive) sb.append("btH ");
+        if (btClientCallActive) sb.append("btC ");
+        if (audioModeCallActive) sb.append("mode ");
+        if (playbackConfigCallActive) sb.append("cfg ");
+        return sb.length() == 0 ? "none" : sb.toString().trim();
     }
 
     private void requestAudioFocusIfNeeded() {
@@ -914,8 +830,6 @@ public class PlaybackService extends MediaSessionService {
         hasAudioFocus = false;
         isDuckedForNav = false;
         mainHandler.removeCallbacks(resumeAfterCallRunnable);
-        mainHandler.removeCallbacks(verifyCanDuckRunnable);
-        mainHandler.removeCallbacks(restoreNavVolumeRunnable);
         if (!userPaused && (player.isPlaying() || player.getPlayWhenReady())) {
             pausedByAudioFocus = true;
             long posMs = player.getCurrentPosition();
@@ -936,57 +850,41 @@ public class PlaybackService extends MediaSessionService {
     private void handleAudioFocusChange(int focusChange) {
         if (player == null) return;
         boolean navOnly = hasActiveNavigationGuidance();
-        postNativeLog("AudioFocus change=" + focusChange + " (navOnly=" + navOnly + ", playing=" + player.isPlaying() + ")");
+        postNativeLog("AudioFocus change=" + focusChange + " (navOnly=" + navOnly + ", callFlags=" + describeActiveCallFlags() + ", playing=" + player.isPlaying() + ")");
 
         switch (focusChange) {
             case AudioManager.AUDIOFOCUS_LOSS:
-                // אפליקציה אחרת (וידאו/מדיה) לקחה פוקוס מלא — עוצרים מיד
-                mainHandler.removeCallbacks(verifyTransientNavRunnable);
+                // אפליקציה אחרת (סרטון/יוטיוב/גוגל צ'אט) לקחה פוקוס מלא — עוצרים מיד ומשחררים את הרמקול
                 pauseForAudioFocus("AUDIOFOCUS_LOSS");
                 break;
 
             case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
-                // אם כבר רואים שזה Waze בלבד — מנמיכים ל-20% בלי לעצור.
-                // אחרת עוצרים מיד (לשיחה/וידאו), ובודקים אחרי 250ms אם נפתח רק ערוץ ניווט של Waze כדי להחזיר על 20%.
-                if (navOnly && !isAnyCallActive()) {
-                    isDuckedForNav = true;
-                    duckedForNavStartMs = System.currentTimeMillis();
-                    mainHandler.removeCallbacks(restoreNavVolumeRunnable);
-                    player.setVolume(0.20f);
-                    postNativeLog("🔉 Waze TRANSIENT -> Ducking volume to 20%");
-                } else {
-                    pauseForAudioFocus("AUDIOFOCUS_LOSS_TRANSIENT");
-                    mainHandler.removeCallbacks(verifyTransientNavRunnable);
-                    mainHandler.postDelayed(verifyTransientNavRunnable, 250);
-                }
+                // שיחת טלפון / הודעה קולית — עוצרים מיד, ובסיום (AUDIOFOCUS_GAIN) נמשיך אוטומטית
+                pauseForAudioFocus("AUDIOFOCUS_LOSS_TRANSIENT");
                 break;
 
             case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
-                // מנמיכים ל-20% עבור Waze, אבל מוודאים אחרי 350ms שזה לא סרטון (activeStreams>=2) ולא שיחה!
+                // Waze / Google Maps שולחים CAN_DUCK (-3) כשהם מדברים ו-GAIN (1) בסיום המשפט:
+                // מנמיכים ל-20% וממשיכים לנגן כרגיל (אלא אם יש שיחה פעילה)
                 if (isAnyCallActive()) {
-                    pauseForAudioFocus("CAN_DUCK_CALL");
+                    pauseForAudioFocus("CAN_DUCK_CALL(" + describeActiveCallFlags() + ")");
                 } else {
                     isDuckedForNav = true;
                     duckedForNavStartMs = System.currentTimeMillis();
-                    mainHandler.removeCallbacks(restoreNavVolumeRunnable);
+                    mainHandler.removeCallbacks(otherMediaConflictRunnable);
                     player.setVolume(0.20f);
-                    postNativeLog("🔉 CAN_DUCK -> Ducking to 20% (verifying Waze vs video in 350ms)");
-                    mainHandler.removeCallbacks(verifyCanDuckRunnable);
-                    mainHandler.postDelayed(verifyCanDuckRunnable, 350);
+                    postNativeLog("🔉 Waze/Nav CAN_DUCK -> Ducking volume to 20%");
                 }
                 break;
 
             case AudioManager.AUDIOFOCUS_GAIN:
                 hasAudioFocus = true;
                 isDuckedForNav = false;
-                mainHandler.removeCallbacks(verifyCanDuckRunnable);
-                mainHandler.removeCallbacks(verifyTransientNavRunnable);
-                mainHandler.removeCallbacks(restoreNavVolumeRunnable);
                 player.setVolume(1.0f);
                 if ((pausedByAudioFocus || pausedByCall || pausedByExternalAudio) && !userPaused && !isAnyCallActive()) {
                     postNativeLog("🔊 AUDIOFOCUS_GAIN -> Scheduling resume");
                     mainHandler.removeCallbacks(resumeAfterCallRunnable);
-                    mainHandler.postDelayed(resumeAfterCallRunnable, 600);
+                    mainHandler.postDelayed(resumeAfterCallRunnable, 500);
                 }
                 break;
 
@@ -1057,14 +955,7 @@ public class PlaybackService extends MediaSessionService {
 
         int activeStreams = countNonNavigationActiveStreams(configs);
 
-        // אם הווליום הונמך ל-20% עבור Waze וכעת ערוץ הניווט הסתיים — מחזירים ל-100% גם אם המערכת לא שלחה AUDIOFOCUS_GAIN
-        if (isDuckedForNav && !hasActiveNavigationGuidance()
-                && (System.currentTimeMillis() - duckedForNavStartMs) >= 1200) {
-            mainHandler.removeCallbacks(restoreNavVolumeRunnable);
-            mainHandler.postDelayed(restoreNavVolumeRunnable, 500);
-        }
-
-        if (!callConfigNow && !userPaused && !isAnyCallActive() && player != null && player.isPlaying()) {
+        if (!callConfigNow && !userPaused && !isAnyCallActive() && !isDuckedForNav && player != null && player.isPlaying()) {
             if (activeStreams >= 2) {
                 mainHandler.removeCallbacks(otherMediaConflictRunnable);
                 mainHandler.postDelayed(otherMediaConflictRunnable, 450);
@@ -1078,40 +969,6 @@ public class PlaybackService extends MediaSessionService {
         }
     }
 
-    private boolean isMusicStreamMuted() {
-        if (audioManager == null) return false;
-        try {
-            boolean muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC);
-            int vol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC);
-            return muted || vol == 0;
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private boolean checkCarBtSystemProperties() {
-        try {
-            Class<?> sysPropClass = Class.forName("android.os.SystemProperties");
-            Method getMethod = sysPropClass.getMethod("get", String.class, String.class);
-            for (String key : CAR_BT_SYS_PROPS) {
-                Object valObj = getMethod.invoke(null, key, "");
-                if (valObj instanceof String) {
-                    String val = ((String) valObj).trim().toLowerCase();
-                    if (!val.isEmpty()
-                            && !"0".equals(val)
-                            && !"false".equals(val)
-                            && !"idle".equals(val)
-                            && !"none".equals(val)
-                            && !"disconnected".equals(val)
-                            && !"-1".equals(val)) {
-                        return true;
-                    }
-                }
-            }
-        } catch (Exception ignored) {}
-        return false;
-    }
-
     private void checkCallAudioMode() {
         if (audioManager == null) return;
         try {
@@ -1119,25 +976,6 @@ public class PlaybackService extends MediaSessionService {
             if (modeInCall != audioModeCallActive) {
                 audioModeCallActive = modeInCall;
                 updateCallState("AUDIO_MODE_POLL:" + audioManager.getMode());
-            }
-
-            // במולטימדיה לרכב: כשנכנסת שיחת בלוטות' מהטלפון, ה-MCU משתיק את STREAM_MUSIC
-            boolean streamMutedNow = isMusicStreamMuted();
-            if (streamMutedNow != streamMutedCallActive) {
-                // משתיקים רק אם הנגן מנגן כרגע או כבר נעצר בגלל ההשתקה
-                if (streamMutedNow && player != null && !userPaused && (player.isPlaying() || player.getPlayWhenReady())) {
-                    streamMutedCallActive = true;
-                    updateCallState("STREAM_MUSIC_MUTED_BY_MCU");
-                } else if (!streamMutedNow && streamMutedCallActive) {
-                    streamMutedCallActive = false;
-                    updateCallState("STREAM_MUSIC_UNMUTED_BY_MCU");
-                }
-            }
-
-            boolean sysPropCallNow = checkCarBtSystemProperties();
-            if (sysPropCallNow != carSysPropBtCallActive) {
-                carSysPropBtCallActive = sysPropCallNow;
-                updateCallState("CAR_SYS_PROP_BT:" + sysPropCallNow);
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1288,19 +1126,6 @@ public class PlaybackService extends MediaSessionService {
                         boolean active = parseGenericBtCallExtra(intent.getExtras());
                         btClientCallActive = active;
                         updateCallState("HFP_CLIENT_CALL:" + active);
-                    } else if (ACTION_STREAM_MUTE_CHANGED.equals(action)
-                            || ACTION_VOLUME_CHANGED.equals(action)
-                            || ACTION_MASTER_MUTE_CHANGED.equals(action)) {
-                        checkCallAudioMode();
-                    } else {
-                        for (String vendorAction : CAR_BT_CALL_ACTIONS) {
-                            if (vendorAction.equals(action)) {
-                                boolean active = parseGenericBtCallExtra(intent.getExtras());
-                                carVendorBtCallActive = active;
-                                updateCallState("CAR_VENDOR_BT(" + action + "):" + active);
-                                break;
-                            }
-                        }
                     }
                 }
             };
@@ -1311,12 +1136,6 @@ public class PlaybackService extends MediaSessionService {
             filter.addAction(BluetoothHeadset.ACTION_AUDIO_STATE_CHANGED);
             filter.addAction(ACTION_HFP_CLIENT_AUDIO_STATE_CHANGED);
             filter.addAction(ACTION_HFP_CLIENT_AG_CALL_CHANGED);
-            filter.addAction(ACTION_STREAM_MUTE_CHANGED);
-            filter.addAction(ACTION_VOLUME_CHANGED);
-            filter.addAction(ACTION_MASTER_MUTE_CHANGED);
-            for (String vendorAction : CAR_BT_CALL_ACTIONS) {
-                filter.addAction(vendorAction);
-            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(callStateReceiver, filter, Context.RECEIVER_EXPORTED);
             } else {
@@ -1760,9 +1579,6 @@ public class PlaybackService extends MediaSessionService {
         mainHandler.removeCallbacks(saveRunnable);
         mainHandler.removeCallbacks(resumeAfterCallRunnable);
         mainHandler.removeCallbacks(otherMediaConflictRunnable);
-        mainHandler.removeCallbacks(verifyCanDuckRunnable);
-        mainHandler.removeCallbacks(verifyTransientNavRunnable);
-        mainHandler.removeCallbacks(restoreNavVolumeRunnable);
         retryHandler.removeCallbacksAndMessages(null);
         saveCurrentPositionSafely(true);
         abandonAudioFocus();
