@@ -366,7 +366,7 @@ class AudioService {
                         this.emit('remotePrev', {});
                         break;
                     case 'nativeLog':
-                        console.info('[NativeAudio]', event.value);
+                        console.warn('[NativeAudio]', event.value);
                         break;
                 }
             });
